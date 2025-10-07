@@ -23,7 +23,7 @@ def load_historical_data(ticker, days):
     start_date = end_date - timedelta(days=days)
     
     try:
-        # Simulação - substitua por sua API real
+        # Simulação 
         dates = pd.date_range(start_date, end_date)
         prices = np.cumsum(np.random.randn(len(dates))) * 0.5 + 50
         volumes = np.random.randint(1000000, 5000000, len(dates))
