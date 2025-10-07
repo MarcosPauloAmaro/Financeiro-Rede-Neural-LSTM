@@ -9,10 +9,10 @@ PERIOD = "1mo"
 INTERVAL = "1d"
 
 def create_database():
-    """Cria o banco de dados sem estrutura fixa"""
+    #Cria o banco de dados sem estrutura fixa
     try:
         os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-        # Apenas cria o arquivo do banco de dados
+        # cria o arquivo do banco de dados
         open(DB_PATH, 'a').close()
         print("Banco de dados pronto para receber dados.")
     except Exception as e:
@@ -20,7 +20,7 @@ def create_database():
         raise
 
 def save_raw_data(df, ticker):
-    """Salva os dados exatamente como vieram do yfinance"""
+    #Salva os dados exatamente como vieram do yfinance
     conn = None
     try:
         conn = sqlite3.connect(DB_PATH)
@@ -37,7 +37,7 @@ def save_raw_data(df, ticker):
             conn.close()
 
 def fetch_stock_data(ticker):
-    """Busca dados do yfinance sem modificações"""
+   #Busca dados do yfinance sem modificações
     try:
         print(f"Baixando dados brutos para {ticker}...")
         df = yf.download(

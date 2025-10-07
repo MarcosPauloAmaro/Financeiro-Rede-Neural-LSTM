@@ -16,14 +16,14 @@ os.makedirs(MODEL_DIR, exist_ok=True)
 TICKERS = ["VALE3_SA", "PETR4_SA"]
 
 def extract_tuple_column(df, col_name):
-    """Extrai valores de colunas no formato ('Nome', 'Ticker')"""
+    #Extrai valores de colunas no formato ('Nome', 'Ticker')
     for col in df.columns:
         if isinstance(col, str) and col_name.lower() in col.lower():
             return df[col]
     return None
 
 def load_and_prepare_data(ticker):
-    """Carrega e prepara os dados com tratamento para formato de tupla"""
+    #Carrega e prepara os dados com tratamento para formato de tupla
     try:
         conn = sqlite3.connect(DB_PATH)
         query = f"SELECT * FROM {ticker}"
@@ -59,7 +59,7 @@ def load_and_prepare_data(ticker):
         return None
 
 def train_model(ticker):
-    """Treina e salva o modelo"""
+    #Treina e salva o modelo
     print(f"\nProcessando {ticker}...")
     
     df = load_and_prepare_data(ticker)
@@ -100,7 +100,7 @@ def train_model(ticker):
     return model_path
 
 def main():
-    """Executa o treinamento para todos os tickers"""
+   # Executa o treinamento para todos os tickers
     print("Iniciando treinamento de modelos...")
     
     for ticker in TICKERS:

@@ -16,7 +16,7 @@ models_cache = {}
 
 @app.on_event("startup")
 async def load_models():
-    """Carrega modelos e métricas na memória"""
+    #Carrega modelos e métricas na memória
     for ticker in TICKERS:
         model_path = MODEL_DIR / f"model_{ticker}.joblib"
         metrics_path = MODEL_DIR / f"metrics_{ticker}.json"
@@ -29,7 +29,7 @@ async def load_models():
 
 @app.get("/model-metrics/{ticker}")
 async def get_metrics(ticker: str):
-    """Retorna métricas detalhadas do modelo"""
+    #Retorna métricas detalhadas do modelo
     if ticker not in models_cache:
         return JSONResponse(
             {"error": f"Modelo {ticker} não encontrado"},
@@ -44,7 +44,6 @@ async def get_metrics(ticker: str):
         "last_training_date": metrics.get("last_date")
     }
 
-# ... (mantenha os outros endpoints existentes)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
