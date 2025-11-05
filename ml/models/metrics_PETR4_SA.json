@@ -1,0 +1,16 @@
+{
+  "mae": 0.8834892997521224,
+  "rmse": 1.0824128971959617,
+  "mape": 3.3402235951080446,
+  "last_date": "2025-10-27T18:20:39.789345",
+  "ticker": "PETR4_SA",
+  "training_samples": 1252,
+  "test_samples": 314,
+  "features_used": [
+    "Close",
+    "Open",
+    "High",
+    "Low",
+    "Volume"
+  ]
+}

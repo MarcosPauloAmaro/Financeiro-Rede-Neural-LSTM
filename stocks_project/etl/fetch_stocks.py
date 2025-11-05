@@ -1,70 +1,55 @@
+# fetch_stocks.py
+"""
+Coleta preços históricos via yfinance e salva os dados brutos em SQLite.
+"""
 import yfinance as yf
 import sqlite3
 import os
+from pathlib import Path
+import pandas as pd
 
-# Configurações
-DB_PATH = 'database/stocks.db'
-TICKERS = ["VALE3.SA", "PETR4.SA"]
-PERIOD = "1mo"
+DB_PATH = Path("database/stocks.db")
+TICKERS = ["VALE3.SA", "PETR4.SA"]  # altere para o que você quiser
+PERIOD = None  # usar start/end se preferir
+START_DATE = "2018-01-01"
+END_DATE = "2024-07-20"
 INTERVAL = "1d"
 
 def create_database():
-    #Cria o banco de dados sem estrutura fixa
-    try:
-        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-        # cria o arquivo do banco de dados
-        open(DB_PATH, 'a').close()
-        print("Banco de dados pronto para receber dados.")
-    except Exception as e:
-        print(f"Erro ao criar banco de dados: {str(e)}")
-        raise
+    os.makedirs(DB_PATH.parent, exist_ok=True)
+    # cria arquivo se não existir
+    DB_PATH.touch(exist_ok=True)
+    print(f"Banco criado/confirmado em: {DB_PATH}")
 
-def save_raw_data(df, ticker):
-    #Salva os dados exatamente como vieram do yfinance
-    conn = None
+def save_raw_data(df: pd.DataFrame, ticker: str):
+    conn = sqlite3.connect(DB_PATH)
     try:
-        conn = sqlite3.connect(DB_PATH)
-        # Adiciona o ticker como coluna
-        df['Ticker'] = ticker
-        # Salva os dados brutos
-        df.to_sql(ticker.replace('.', '_'), conn, if_exists='replace', index=True)
-        print(f"Dados brutos de {ticker} salvos com sucesso.")
-    except Exception as e:
-        print(f"Erro ao salvar dados de {ticker}: {str(e)}")
-        raise
+        # garante que index de datas vira coluna
+        df = df.copy()
+        df.index.name = "Date"
+        df.reset_index(inplace=True)
+        # adiciona coluna do ticker
+        df["Ticker"] = ticker
+        table_name = ticker.replace(".", "_")
+        df.to_sql(table_name, conn, if_exists="replace", index=False)
+        print(f"Dados salvos: {table_name} ({len(df)} linhas)")
     finally:
-        if conn:
-            conn.close()
+        conn.close()
 
-def fetch_stock_data(ticker):
-   #Busca dados do yfinance sem modificações
-    try:
-        print(f"Baixando dados brutos para {ticker}...")
-        df = yf.download(
-            ticker, 
-            period=PERIOD, 
-            interval=INTERVAL,
-            progress=False
-        )
-        return df if not df.empty else None
-    except Exception as e:
-        print(f"Erro ao baixar dados de {ticker}: {str(e)}")
+def fetch_stock_data(ticker: str, start=START_DATE, end=END_DATE, interval=INTERVAL):
+    print(f"Baixando {ticker} de {start} até {end} ...")
+    df = yf.download(ticker, start=start, end=end, interval=interval, progress=False)
+    if df is None or df.empty:
+        print(f"Nenhum dado retornado para {ticker}")
         return None
+    return df
 
 def main():
-    # Prepara o banco de dados
     create_database()
-    
-    # Baixa e salva os dados para cada ticker
     for ticker in TICKERS:
-        try:
-            df = fetch_stock_data(ticker)
-            if df is not None:
-                save_raw_data(df, ticker)
-        except Exception as e:
-            print(f"Falha ao processar {ticker}: {str(e)}")
-    
-    print("Processo concluído. Dados salvos exatamente como vieram do yfinance.")
+        df = fetch_stock_data(ticker)
+        if df is not None:
+            save_raw_data(df, ticker)
 
 if __name__ == "__main__":
     main()
