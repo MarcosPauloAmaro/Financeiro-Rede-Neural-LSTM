@@ -1,179 +1,169 @@
-# train_models.py
 """
-Carrega dados do SQLite, prepara sequências, treina LSTM para predict close price,
-salva modelo e scaler, grava métricas em JSON.
+Treina modelos LSTM para previsão de preços de ações.
+
+Inclui:
+- monitoramento de CPU/RAM/GPU por época
+- cálculo de métricas (MAE, RMSE, MAPE, R², Pearson)
+- salvamento de:
+    - CSV de monitoramento: training_monitor_logs.csv
+    - métricas por ativo: metrics_<ticker>.json
+    - backtest por ativo: backtest_<ticker>.csv
 """
+
 import sqlite3
 from pathlib import Path
 import pandas as pd
 import numpy as np
-import json
 import os
-import re
-from datetime import datetime
 from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import r2_score
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import LSTM, Dense, Dropout
-from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint
+from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint, Callback
 import joblib
+import psutil
+import time
+import subprocess
+import json
 
-# Suprimir mensagens do TensorFlow
+# Suprimir mensagens de log do TensorFlow
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
 
+# Caminhos
 DB_PATH = Path("database/stocks.db")
 MODEL_DIR = Path("ml/models")
 MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
-# Configurações de modelagem
+# Configurações
 TICKERS = ["VALE3_SA", "PETR4_SA"]
 WINDOW_SIZE = 60
-EPOCHS = 50
+EPOCHS = 20      # ajuste se quiser mais
 BATCH_SIZE = 32
+FUTURE_STEPS = 30
 
-def clean_column_name(col_name):
-    """Limpa nomes de colunas que venham como tuplas do SQLite"""
-    if isinstance(col_name, str):
-        # Remove parênteses e aspas, pega apenas a primeira parte da tupla
-        match = re.match(r"^\s*\('([^']+)',\s*[^)]*\)\s*$", col_name)
-        if match:
-            return match.group(1)
-        
-        # Tenta outro padrão comum
-        match = re.match(r"^\(['\"]([^'\"]+)['\"],\s*[^)]*\)$", col_name)
-        if match:
-            return match.group(1)
-        
-        # Se já estiver limpo, retorna como está
-        return col_name.strip()
-    return str(col_name)
+# Logs globais de monitoramento (por época)
+TRAINING_MONITOR_LOGS = []
 
-def check_database_structure():
-    """Verifica a estrutura do banco de dados"""
-    print("\n=== VERIFICANDO ESTRUTURA DO BANCO DE DADOS ===")
+
+# ==========================================================
+# MONITORAMENTO - CPU, RAM, GPU
+# ==========================================================
+
+def get_gpu_usage():
+    """
+    Usa nvidia-smi para tentar pegar uso de GPU.
+    Se não tiver NVIDIA/nvidia-smi, retorna (None, None).
+    """
+    try:
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=utilization.gpu,memory.used",
+                "--format=csv,noheader,nounits",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
+        )
+        util_str, mem_str = result.stdout.strip().split(",")
+        return float(util_str), float(mem_str)
+    except Exception:
+        return None, None
+
+
+def get_resource_usage():
+    """
+    Retorna uso de CPU e RAM do processo atual.
+    """
+    proc = psutil.Process(os.getpid())
+    cpu = psutil.cpu_percent(interval=0.0)
+    mem_percent = proc.memory_percent()
+    mem_mb = proc.memory_info().rss / (1024 * 1024)
+    return cpu, mem_percent, mem_mb
+
+
+class TrainingMonitorCallback(Callback):
+    """
+    Callback que mede tempo de cada época + CPU/RAM/GPU
+    e grava tudo na lista global TRAINING_MONITOR_LOGS.
+    """
+
+    def __init__(self, ticker):
+        super().__init__()
+        self.ticker = ticker
+
+    def on_train_begin(self, logs=None):
+        cpu, mem_pct, mem_mb = get_resource_usage()
+        gpu_util, gpu_mem = get_gpu_usage()
+        print(f"\n[MONITOR] Iniciando treino para {self.ticker}")
+        print(
+            f"          CPU={cpu:.1f}% | RAM={mem_pct:.1f}% (~{mem_mb:.1f}MB) | "
+            f"GPU={gpu_util if gpu_util is not None else 0:.1f}% "
+            f"({gpu_mem if gpu_mem is not None else 0:.1f}MB)"
+        )
+
+    def on_epoch_begin(self, epoch, logs=None):
+        self.epoch_start = time.perf_counter()
+
+    def on_epoch_end(self, epoch, logs=None):
+        elapsed = time.perf_counter() - self.epoch_start
+        cpu, mem_pct, mem_mb = get_resource_usage()
+        gpu_util, gpu_mem = get_gpu_usage()
+        loss = logs.get("loss")
+        val_loss = logs.get("val_loss")
+
+        global_step = len(TRAINING_MONITOR_LOGS) + 1
+
+        TRAINING_MONITOR_LOGS.append({
+            "global_step": global_step,           # linha global (1,2,3,...)
+            "ticker": self.ticker,
+            "epoch": epoch + 1,                  # época do modelo (1..EPOCHS)
+            "time_s": elapsed,
+            "cpu_percent": cpu,
+            "ram_percent": mem_pct,
+            "ram_mb": mem_mb,
+            "gpu_util_percent": gpu_util,
+            "gpu_mem_mb": gpu_mem,
+            "loss": loss,
+            "val_loss": val_loss,
+        })
+
+        print(
+            f"[MONITOR] {self.ticker} | Época {epoch + 1} | "
+            f"Tempo={elapsed:.2f}s | CPU={cpu:.1f}% | RAM={mem_pct:.1f}% "
+            f"| Loss={loss:.4f} | Val Loss={val_loss:.4f}"
+        )
+
+
+# ==========================================================
+# FUNÇÕES AUXILIARES
+# ==========================================================
+
+def load_table(table_name: str) -> pd.DataFrame:
+    """
+    Carrega os dados do SQLite.
+    """
     conn = sqlite3.connect(DB_PATH)
-    
-    # Listar todas as tabelas
-    tables = pd.read_sql_query("SELECT name FROM sqlite_master WHERE type='table'", conn)
-    print("Tabelas no banco:", tables['name'].tolist())
-    
-    # Verificar estrutura de cada tabela
-    for table in tables['name']:
-        print(f"\n--- Estrutura da tabela {table} ---")
-        structure = pd.read_sql_query(f"PRAGMA table_info({table})", conn)
-        print("Estrutura:", structure)
-        
-        # Mostrar primeiras linhas com colunas limpas
-        sample = pd.read_sql_query(f"SELECT * FROM {table} LIMIT 3", conn)
-        sample_clean = sample.copy()
-        sample_clean.columns = [clean_column_name(col) for col in sample.columns]
-        print(f"Amostra de dados:\n{sample_clean}")
-        print(f"Tipos de dados:\n{sample_clean.dtypes}")
-    
+    df = pd.read_sql(f"SELECT * FROM {table_name}", conn)
     conn.close()
 
-def load_table(ticker_table: str) -> pd.DataFrame:
-    """Carrega dados da tabela com tratamento robusto para colunas"""
-    print(f"Carregando tabela: {ticker_table}")
-    
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        # Primeiro, verificar se a tabela existe
-        cursor = conn.cursor()
-        cursor.execute(f"SELECT name FROM sqlite_master WHERE type='table' AND name='{ticker_table}'")
-        if not cursor.fetchone():
-            print(f"Tabela {ticker_table} não encontrada no banco!")
-            return None
-            
-        # Carregar dados
-        df = pd.read_sql_query(f"SELECT * FROM {ticker_table}", conn)
-        
-        if df.empty:
-            print(f"Tabela {ticker_table} está vazia!")
-            return None
-            
-        print(f"Colunas originais: {df.columns.tolist()}")
-        
-        # Limpar nomes das colunas
-        df_clean = df.copy()
-        df_clean.columns = [clean_column_name(col) for col in df.columns]
-        print(f"Colunas após limpeza: {df_clean.columns.tolist()}")
-        
-    except Exception as e:
-        print(f"Erro ao carregar tabela {ticker_table}: {str(e)}")
-        return None
-    finally:
-        conn.close()
+    if "Date" in df.columns:
+        df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+        df.dropna(subset=["Date"], inplace=True)
+        df.sort_values("Date", inplace=True)
+        df.reset_index(drop=True, inplace=True)
 
-    # Normalizar nomes de colunas (case insensitive)
-    column_mapping = {}
-    for col in df_clean.columns:
-        col_lower = col.lower()
-        if col_lower in ["date", "data", "datetime"]:
-            column_mapping[col] = "Date"
-        elif col_lower in ["close", "fechamento", "close_price", "close_price"]:
-            column_mapping[col] = "Close"
-        elif col_lower in ["open", "abertura", "open_price"]:
-            column_mapping[col] = "Open"
-        elif col_lower in ["high", "maxima", "high_price", "maximum"]:
-            column_mapping[col] = "High"
-        elif col_lower in ["low", "minima", "low_price", "minimum"]:
-            column_mapping[col] = "Low"
-        elif "volume" in col_lower:
-            column_mapping[col] = "Volume"
-        elif "ticker" in col_lower:
-            column_mapping[col] = "Ticker"
-    
-    # Aplicar renomeação
-    df_clean.rename(columns=column_mapping, inplace=True)
-    print(f"Colunas após normalização: {df_clean.columns.tolist()}")
-    
-    # Verificar se temos coluna Date
-    if "Date" not in df_clean.columns:
-        print("ERRO: Nenhuma coluna de data encontrada após normalização!")
-        print("Tentando encontrar coluna de data manualmente...")
-        
-        # Buscar qualquer coluna que possa ser data
-        for col in df_clean.columns:
-            sample_value = str(df_clean[col].iloc[0]) if len(df_clean) > 0 else ""
-            if any(keyword in col.lower() for keyword in ['date', 'time', 'data']) or \
-               any(pattern in sample_value for pattern in ['-', '/', '202']):
-                print(f"Usando coluna '{col}' como data")
-                df_clean.rename(columns={col: 'Date'}, inplace=True)
-                break
-        else:
-            print("Nenhuma coluna de data potencial encontrada!")
-            return None
-    
-    # Verificar se temos coluna Close
-    if "Close" not in df_clean.columns:
-        print("ERRO: Coluna 'Close' não encontrada!")
-        return None
-    
-    # Converter coluna Date para datetime
-    try:
-        df_clean["Date"] = pd.to_datetime(df_clean["Date"])
-        print(f"Coluna Date convertida para datetime: {df_clean['Date'].dtype}")
-    except Exception as e:
-        print(f"Erro ao converter coluna Date: {str(e)}")
-        print("Amostra dos valores de data:")
-        print(df_clean["Date"].head())
-        return None
-    
-    # Ordenar por data
-    df_clean.sort_values("Date", inplace=True)
-    df_clean.reset_index(drop=True, inplace=True)
-    
-    print(f"✅ Dataset carregado: {len(df_clean)} registros")
-    print(f"📅 Período: {df_clean['Date'].min()} até {df_clean['Date'].max()}")
-    
-    return df_clean
+    return df
+
 
 def create_sequences(values: np.ndarray, window: int):
     X, y = [], []
     for i in range(window, len(values)):
-        X.append(values[i-window:i])
-        y.append(values[i, 0])  # assumindo que close é a primeira coluna no array de features
+        X.append(values[i - window:i])
+        y.append(values[i, 0])  # primeira coluna = Close
     return np.array(X), np.array(y)
+
 
 def build_lstm_model(input_shape):
     model = Sequential([
@@ -182,164 +172,162 @@ def build_lstm_model(input_shape):
         LSTM(64, return_sequences=False),
         Dropout(0.2),
         Dense(32, activation="relu"),
-        Dense(1)  # previsão do preço de fechamento
+        Dense(1),
     ])
     model.compile(optimizer="adam", loss="mse", metrics=["mae"])
     return model
 
-def train_for_ticker(ticker_table):
-    print(f"\n{'='*50}")
-    print(f"=== Treinando para {ticker_table} ===")
-    print(f"{'='*50}")
-    
-    # Verificar se o banco existe
-    if not DB_PATH.exists():
-        print(f"❌ ERRO: Banco de dados não encontrado em {DB_PATH}")
-        return
-        
-    df = load_table(ticker_table)
+
+def invert_close_from_scaled(arr_scaled: np.ndarray, scaler: MinMaxScaler, n_features: int):
+    """
+    Recebe um array 1D com o 'Close' escalado e faz o inverse_transform só dessa coluna,
+    usando dummy features para manter o shape correto.
+    """
+    dummy = np.zeros((len(arr_scaled), n_features))
+    dummy[:, 0] = arr_scaled  # coluna 0 = Close
+    return scaler.inverse_transform(dummy)[:, 0]
+
+
+# ==========================================================
+# TREINO POR TICKER
+# ==========================================================
+
+def train_for_ticker(ticker: str):
+    print("\n=======================================")
+    print(f" Treinando modelo para {ticker}")
+    print("=======================================")
+
+    df = load_table(ticker)
     if df is None or df.empty:
-        print("❌ Sem dados para treinamento.")
+        print(f"[ERRO] Tabela vazia para {ticker}")
         return
 
-    # Verificar colunas disponíveis
-    available_cols = df.columns.tolist()
-    print(f"📋 Colunas disponíveis: {available_cols}")
-    
-    # Selecionar colunas para features (priorizar Close, Open, High, Low, Volume)
-    feature_cols = []
-    for col in ["Close", "Open", "High", "Low", "Volume"]:
-        if col in df.columns:
-            feature_cols.append(col)
-    
-    if "Close" not in feature_cols:
-        print("❌ ERRO: Coluna 'Close' não encontrada!")
-        return
-        
-    print(f"🎯 Colunas usadas como features: {feature_cols}")
+    # features usadas
+    features = ["Close", "Open", "High", "Low", "Volume"]
+    for col in features:
+        if col not in df.columns:
+            df[col] = df["Close"]
+    data = df[features].astype(float)
 
-    # Preparar dados
-    data = df[feature_cols].copy()
-    
-    # Preencher NAs
-    if data.isna().any().any():
-        print("🔄 Preenchendo valores NaN...")
-        data = data.ffill().bfill()
-    
-    # Verificar se ainda há NAs
-    if data.isna().any().any():
-        print("⚠️  Aviso: Ainda existem valores NaN após preenchimento")
-        data = data.dropna()
-    
-    # Converter para float
-    try:
-        data = data.astype(float)
-        print(f"✅ Dados convertidos para float: {data.shape}")
-    except Exception as e:
-        print(f"❌ Erro ao converter dados para float: {str(e)}")
-        print("Amostra dos dados problemáticos:")
-        print(data.head())
-        return
-
-    # Normalizar com MinMax
     scaler = MinMaxScaler()
     scaled = scaler.fit_transform(data.values)
 
-    # Criar sequências
     X, y = create_sequences(scaled, WINDOW_SIZE)
-    
     if len(X) == 0:
-        print(f"❌ Dados insuficientes para criar sequências. Necessário mínimo de {WINDOW_SIZE + 1} registros.")
-        print(f"📊 Registros disponíveis: {len(data)}")
+        print(f"[ERRO] Dados insuficientes para {ticker}")
         return
 
-    print(f"📦 Sequências criadas: {len(X)}")
-    print(f"🔢 Shape de X: {X.shape}")
+    # mapeia datas para cada alvo (y)
+    # y[i] corresponde a df["Close"][WINDOW_SIZE + i]
+    dates_for_y = df["Date"].iloc[WINDOW_SIZE:].reset_index(drop=True)
 
-    # Dividir treino/test (time-series split)
-    split = int(0.8 * len(X))
+    split = int(len(X) * 0.8)
     X_train, X_test = X[:split], X[split:]
     y_train, y_test = y[:split], y[split:]
-    
-    print(f"🏋️  Treino: {len(X_train)} sequências")
-    print(f"🧪 Teste: {len(X_test)} sequências")
+    dates_test = dates_for_y.iloc[split:]
 
-    # Model input shape = (window_size, n_features)
     model = build_lstm_model((WINDOW_SIZE, scaled.shape[1]))
+    model_path = MODEL_DIR / f"lstm_{ticker}.keras"
 
-    model_name = MODEL_DIR / f"lstm_{ticker_table}.keras"
-    checkpoint = ModelCheckpoint(str(model_name), save_best_only=True, monitor="val_loss", verbose=1)
-    early = EarlyStopping(monitor="val_loss", patience=8, restore_best_weights=True)
+    callbacks = [
+        EarlyStopping(monitor="val_loss", patience=5,
+                      restore_best_weights=True),
+        ModelCheckpoint(str(model_path), monitor="val_loss",
+                        save_best_only=True),
+        TrainingMonitorCallback(ticker),
+    ]
 
-    print("🚀 Iniciando treinamento...")
-    history = model.fit(
-        X_train, y_train,
+    model.fit(
+        X_train,
+        y_train,
         validation_data=(X_test, y_test),
         epochs=EPOCHS,
         batch_size=BATCH_SIZE,
-        callbacks=[checkpoint, early],
-        verbose=1
+        callbacks=callbacks,
+        verbose=1,
     )
 
-    # Carregar melhor modelo salvo
-    model.load_weights(str(model_name))
+    # --------- Avaliação no conjunto de teste ---------
+    # y_test está em escala "scaled" (Close). Vamos inverter e calcular métricas.
+    y_test_inv = invert_close_from_scaled(
+        y_test, scaler, n_features=len(features))
 
-    # Prever (em escala)
-    preds = model.predict(X_test).flatten()
+    y_pred_scaled = model.predict(X_test, verbose=0).flatten()
+    y_pred_inv = invert_close_from_scaled(
+        y_pred_scaled, scaler, n_features=len(features))
 
-    # Inverter escala somente para a coluna Close:
-    def invert_scale(arr_scaled_column):
-        n_features = scaled.shape[1]
-        dummy = np.zeros((len(arr_scaled_column), n_features))
-        dummy[:, 0] = arr_scaled_column  # Close assumed at index 0
-        return scaler.inverse_transform(dummy)[:, 0]
+    mae = float(np.mean(np.abs(y_test_inv - y_pred_inv)))
+    rmse = float(np.sqrt(np.mean((y_test_inv - y_pred_inv) ** 2)))
+    mape = float(
+        np.mean(np.abs((y_test_inv - y_pred_inv) / (y_test_inv + 1e-9))) * 100)
+    r2 = float(r2_score(y_test_inv, y_pred_inv))
+    pearson = float(np.corrcoef(y_test_inv, y_pred_inv)[0, 1])
 
-    y_test_inv = invert_scale(y_test)
-    preds_inv = invert_scale(preds)
+    print(f"\n[MÉTRICAS - {ticker}]")
+    print(f"MAE      : {mae:.4f}")
+    print(f"RMSE     : {rmse:.4f}")
+    print(f"MAPE (%) : {mape:.2f}")
+    print(f"R²       : {r2:.4f}")
+    print(f"Pearson  : {pearson:.4f}")
 
-    # Métricas
-    mae = float(np.mean(np.abs(y_test_inv - preds_inv)))
-    rmse = float(np.sqrt(np.mean((y_test_inv - preds_inv)**2)))
-    mape = float(np.mean(np.abs((y_test_inv - preds_inv) / (y_test_inv + 1e-9))) * 100)
+    # --------- Salvar scaler e métricas ---------
+    joblib.dump(scaler, MODEL_DIR / f"scaler_{ticker}.joblib")
 
     metrics = {
+        "ticker": ticker,
         "mae": mae,
         "rmse": rmse,
         "mape": mape,
-        "last_date": datetime.utcnow().isoformat(),
-        "ticker": ticker_table,
-        "training_samples": len(X_train),
-        "test_samples": len(X_test),
-        "features_used": feature_cols
+        "r2": r2,
+        "pearson": pearson,
+        "test_samples": int(len(y_test_inv)),
+        "window_size": WINDOW_SIZE,
+        "future_steps": FUTURE_STEPS,
     }
 
-    # Salvar scaler e métricas
-    scaler_path = MODEL_DIR / f"scaler_{ticker_table}.joblib"
-    joblib.dump(scaler, scaler_path)
+    metrics_path = MODEL_DIR / f"metrics_{ticker}.json"
+    with open(metrics_path, "w", encoding="utf-8") as f:
+        json.dump(metrics, f, indent=2, ensure_ascii=False)
 
-    metrics_path = MODEL_DIR / f"metrics_{ticker_table}.json"
-    with open(metrics_path, "w", encoding='utf-8') as f:
-        json.dump(metrics, f, indent=2)
+    print(f"[OK] Métricas salvas em {metrics_path}")
 
-    print(f"\n✅ Treino finalizado para {ticker_table}")
-    print("📊 Métricas:")
-    print(f"   MAE: {mae:.4f}")
-    print(f"   RMSE: {rmse:.4f}")
-    print(f"   MAPE: {mape:.2f}%")
-    print(f"💾 Modelo salvo em: {model_name}")
-    print(f"📐 Scaler salvo em: {scaler_path}")
-    print(f"📈 Metrics salvo em: {metrics_path}")
+    # --------- Salvar BACKTEST (Real vs Previsto no tempo) ---------
+    backtest_df = pd.DataFrame({
+        "Date": dates_test.values,
+        "Real": y_test_inv,
+        "Predicted": y_pred_inv,
+    })
+    backtest_path = MODEL_DIR / f"backtest_{ticker}.csv"
+    backtest_df.to_csv(backtest_path, index=False)
+    print(f"[OK] Backtest salvo em {backtest_path}")
+
+    print(f"[OK] Modelo e scaler salvos para {ticker}")
+
+
+# ==========================================================
+# MAIN
+# ==========================================================
 
 def main():
-    print("🚀 Iniciando treinamento de modelos LSTM")
-    
-    # Verificar estrutura do banco primeiro
-    check_database_structure()
-    
     for t in TICKERS:
         train_for_ticker(t)
-    
-    print("\n🎯 Todos os treinamentos concluídos!")
+
+    # monta DataFrame com todos os logs e salva em CSV
+    if TRAINING_MONITOR_LOGS:
+        df_logs = pd.DataFrame(TRAINING_MONITOR_LOGS)
+
+        for col in ["time_s", "cpu_percent", "ram_percent", "ram_mb",
+                    "gpu_util_percent", "gpu_mem_mb", "loss", "val_loss"]:
+            if col in df_logs.columns:
+                df_logs[col] = df_logs[col].astype(float).round(3)
+
+        csv_path = MODEL_DIR / "training_monitor_logs.csv"
+        df_logs.to_csv(csv_path, index=False)
+        print("\n[MONITOR] CSV de monitoramento salvo em:")
+        print(f"          {csv_path}")
+    else:
+        print("\n[MONITOR] Nenhum log gerado (sem treino?)")
+
 
 if __name__ == "__main__":
     main()

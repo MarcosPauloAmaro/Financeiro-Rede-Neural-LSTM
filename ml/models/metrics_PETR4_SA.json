@@ -1,16 +1,11 @@
 {
-  "mae": 0.8834892997521224,
-  "rmse": 1.0824128971959617,
-  "mape": 3.3402235951080446,
-  "last_date": "2025-10-27T18:20:39.789345",
   "ticker": "PETR4_SA",
-  "training_samples": 1252,
-  "test_samples": 314,
-  "features_used": [
-    "Close",
-    "Open",
-    "High",
-    "Low",
-    "Volume"
-  ]
+  "mae": 0.39434586465004867,
+  "rmse": 0.5284202403078457,
+  "mape": 1.259840529734522,
+  "r2": 0.7267175384414228,
+  "pearson": 0.8535113615282601,
+  "test_samples": 87,
+  "window_size": 60,
+  "future_steps": 30
 }

@@ -1,16 +1,11 @@
 {
-  "mae": 0.893415219467501,
-  "rmse": 1.1467901333194546,
-  "mape": 1.5934951778268165,
-  "last_date": "2025-10-27T18:20:14.431172",
   "ticker": "VALE3_SA",
-  "training_samples": 1252,
-  "test_samples": 314,
-  "features_used": [
-    "Close",
-    "Open",
-    "High",
-    "Low",
-    "Volume"
-  ]
+  "mae": 1.2557522852835787,
+  "rmse": 1.6016800585668527,
+  "mape": 2.0581227387100043,
+  "r2": 0.9012996886417248,
+  "pearson": 0.9886582771597213,
+  "test_samples": 87,
+  "window_size": 60,
+  "future_steps": 30
 }
